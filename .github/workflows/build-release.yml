@@ -1,0 +1,46 @@
+name: build-release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验脚本语法
+        run: |
+          sh -n install.sh
+          sh -n uninstall.sh
+          sh -n bin/ipa-run.sh
+          sh -n bin/ipa-daemon.sh
+          python3 -m py_compile bin/ip_geo_anchor.py
+
+      - name: 打包部署包
+        run: |
+          rm -rf bin/__pycache__ dist
+          mkdir -p dist
+          tar czf dist/ip-sentinel-lite.tar.gz --exclude='__pycache__' ip-sentinel-lite 2>/dev/null || \
+          tar czf dist/ip-sentinel-lite.tar.gz --exclude='__pycache__' \
+            --transform 's,^\.,ip-sentinel-lite,' .
+          ls -lh dist/
+
+      - name: 上传为 Actions 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ip-sentinel-lite-tar
+          path: dist/ip-sentinel-lite.tar.gz
+
+      - name: 发布 Release（仅打 tag 时）
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/ip-sentinel-lite.tar.gz
+          generate_release_notes: true

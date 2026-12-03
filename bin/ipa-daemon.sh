@@ -15,7 +15,7 @@ load_conf() {
         val=${line#*=}
         key=$(echo "$key" | tr -d '[:space:]')
         case "$key" in
-            COUNTRY|PROXY|ROTATE_DAYS|NODE_KEY|INTERVAL|MIN_ACTIONS|MAX_ACTIONS|MIN_DELAY|MAX_DELAY|TIMEOUT|STATE_FILE|LOG_FILE|PIP_INDEX_URL)
+            COUNTRY|PROXY|ROTATE_DAYS|NODE_KEY|INTERVAL|MIN_ACTIONS|MAX_ACTIONS|MIN_DELAY|MAX_DELAY|TIMEOUT|STATE_FILE|LOG_FILE|PIP_INDEX_URL|COOKIE_DIR|LOCK_FILE|LOG_MAX_BYTES|LOG_BACKUPS)
                 q=$(printf '%s' "$val" | sed "s/'/'\\\\''/g")
                 printf '%s=%s%s%s\n' "$key" "'" "$q" "'" ;;
         esac
@@ -35,6 +35,9 @@ MIN_DELAY=${MIN_DELAY:-8}
 MAX_DELAY=${MAX_DELAY:-25}
 TIMEOUT=${TIMEOUT:-20}
 STATE_FILE=${STATE_FILE:-/var/lib/ip-sentinel-lite/state.json}
+COOKIE_DIR=${COOKIE_DIR:-/var/lib/ip-sentinel-lite/cookies}
+LOCK_FILE=${LOCK_FILE:-/run/ip-sentinel-lite.lock}
+export LOG_MAX_BYTES LOG_BACKUPS
 LOG_FILE=${LOG_FILE:-/var/log/ip-sentinel-lite/ipa.log}
 mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$STATE_FILE")" 2>/dev/null
 
@@ -44,7 +47,8 @@ while true; do
     set -- --country "$COUNTRY" --rotate-days "$ROTATE_DAYS" --rounds 1 \
            --min-actions "$MIN_ACTIONS" --max-actions "$MAX_ACTIONS" \
            --min-delay "$MIN_DELAY" --max-delay "$MAX_DELAY" \
-           --timeout "$TIMEOUT" --state "$STATE_FILE" --log "$LOG_FILE"
+           --timeout "$TIMEOUT" --state "$STATE_FILE" --log "$LOG_FILE" \
+           --cookie-dir "$COOKIE_DIR" --lock-file "$LOCK_FILE"
     [ -n "$PROXY" ] && set -- "$@" --proxy "$PROXY"
     [ -n "$NODE_KEY" ] && set -- "$@" --node-key "$NODE_KEY"
     "$VENV/bin/python" "$APP" "$@"

@@ -105,7 +105,7 @@ ok "venv 可用"
 
 # ---------- 4. 建 venv ----------
 say "创建虚拟环境 $APP_HOME/venv ..."
-mkdir -p "$APP_HOME/bin" "$VAR_DIR" "$LOG_DIR"
+mkdir -p "$APP_HOME/bin" "$VAR_DIR" "$LOG_DIR" "$VAR_DIR/cookies"
 [ -d "$APP_HOME/venv" ] || python3 -m venv "$APP_HOME/venv" || die "创建 venv 失败"
 ok "venv 就绪"
 
@@ -235,6 +235,7 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
 fi
 echo "    $APP_HOME/bin/ipa-run.sh once     # 手动跑一轮"
 echo "    $APP_HOME/bin/ipa-run.sh status   # 查看节点状态"
+echo "    $APP_HOME/bin/ipa-run.sh verify   # 效果验证(出口归属是否吻合目标国)"
 echo "    $APP_HOME/bin/ipa-run.sh stop     # 停止(仅SysV模式)"
 echo ""
 c_ylw "提醒: 请确保 CONF 中 PROXY/网络能出网到目标国; 真实本地家宽直连可留空 PROXY。"

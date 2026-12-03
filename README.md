@@ -24,6 +24,31 @@ sudo sh install.sh --country SG --pip-index https://mirrors.aliyun.com/pypi/simp
 
 安装完成即自动常驻（systemd 或 cron）。改配置后重启：`systemctl restart ipa`。
 
+## 效果验证（`--verify` / `ipa-run.sh verify`）
+
+养护本身只"发信号"，`--verify` 用第三方 IP 库视角探测当前出口归属并与目标国比对，
+结果写入状态文件的 `verify_history` 时序（`--status` 会显示最近一次与吻合率）。
+**注意：这是第三方 IP 库视角，不等于 Google 内部地区判定，仅供趋势参考。**
+
+```sh
+/opt/ip-sentinel-lite/bin/ipa-run.sh verify
+```
+
+## cookie 持久化
+
+`COOKIE_DIR` 非空时，按节点键（出口IP/主机名）把 cookie 落盘并跨会话复用，
+让每次养护是"同一台设备的连续访问"而非"全新访客"（更像真人，降低机器人特征）。
+文件 `chmod 600`。不想复用时加 `--no-cookie-reuse` 或清空 `COOKIE_DIR`。
+
+## 单实例锁
+
+`LOCK_FILE` 非空时用 flock 防并发（cron 定时与手动 `once` 同时触发时，后者自动跳过，
+避免并发同时打 Google）。
+
+## 日志轮转
+
+按大小自动轮转：`LOG_MAX_BYTES`（默认 5MB）与 `LOG_BACKUPS`（默认保留 3 份）。
+
 ## 配置
 
 编辑 `/etc/ip-sentinel-lite/ipa.conf`：

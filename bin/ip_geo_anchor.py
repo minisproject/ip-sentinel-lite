@@ -228,10 +228,37 @@ def choose_impersonate(force=None, rotate=False, node_key=None, rotate_days=14):
     return IMPERSONATE_POOL[idx]
 
 
+LOG_MAX_BYTES = int(os.environ.get("LOG_MAX_BYTES", str(5 * 1024 * 1024)))  # 5MB
+LOG_BACKUPS = int(os.environ.get("LOG_BACKUPS", "3"))
+
+
+def _rotate_log(path):
+    """按大小轮转: path -> path.1 -> path.2 ... 仅保留 LOG_BACKUPS 份"""
+    if not path or LOG_MAX_BYTES <= 0:
+        return
+    try:
+        if os.path.exists(path) and os.path.getsize(path) >= LOG_MAX_BYTES:
+            for i in range(LOG_BACKUPS - 1, 0, -1):
+                src = "%s.%d" % (path, i)
+                dst = "%s.%d" % (path, i + 1)
+                if os.path.exists(src):
+                    try:
+                        os.replace(src, dst)
+                    except OSError:
+                        pass
+            try:
+                os.replace(path, "%s.1" % path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def log(path, msg):
     line = "[%s] %s" % (_dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
     print(line)
     if path:
+        _rotate_log(path)
         try:
             with open(path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
@@ -275,6 +302,16 @@ def print_status(state_path, as_json=False):
         print("上一轮      : %s  动作 %s, ok=%s fail=%s status429=%s" % (
             last.get("time", "-"), last.get("actions", "-"),
             last.get("ok", "-"), last.get("fail", "-"), last.get("status_429", "-")))
+    vl = d.get("verify_last")
+    if vl:
+        print("效果验证    : %s 目标=%s 实际=%s %s" % (
+            vl.get("checked_at", "-"), vl.get("target_cc", "?"),
+            vl.get("real_cc", "?") or "?", "✔一致" if vl.get("match") else "✘不一致"))
+        hist = d.get("verify_history", [])
+        if len(hist) >= 2:
+            m = sum(1 for x in hist if x.get("match"))
+            print("验证趋势    : 近 %d 次中 %d 次吻合 (%.0f%%)" % (
+                len(hist), m, 100.0 * m / len(hist)))
     print("=" * 60)
     return 0
 
@@ -326,10 +363,120 @@ def _sess(imp, proxy=None):
     return cffi.Session(impersonate=imp)
 
 
+# ---------------- Cookie 持久化(跨会话保持同一"设备") ----------------
+def _cookie_path(cookie_dir, node_key):
+    safe = "".join(c if (c.isalnum() or c in "-._") else "_" for c in str(node_key))[:64]
+    return os.path.join(cookie_dir, "cookies_%s.json" % safe)
+
+
+def _dump_cookies(session):
+    out = []
+    try:
+        for c in session.cookies.jar:
+            out.append({"name": c.name, "value": c.value, "domain": c.domain,
+                        "path": c.path or "/", "secure": bool(c.secure),
+                        "expires": c.expires})
+    except Exception:
+        pass
+    return out
+
+
+def _load_cookies(session, items):
+    from http.cookiejar import Cookie
+    now = time.time()
+    n = 0
+    for it in items or []:
+        try:
+            exp = it.get("expires")
+            if exp is not None and exp != "" and float(exp) < now:
+                continue  # 跳过已过期
+            dom = it.get("domain") or ""
+            ck = Cookie(version=0, name=it["name"], value=it.get("value", ""),
+                        port=None, port_specified=False, domain=dom,
+                        domain_specified=bool(dom.startswith(".")),
+                        domain_initial_dot=dom.startswith("."),
+                        path=it.get("path") or "/", path_specified=True,
+                        secure=it.get("secure", False),
+                        expires=(int(float(exp)) if exp not in (None, "") else None),
+                        discard=False, comment=None, comment_url=None, rest=None)
+            session.cookies.jar.set_cookie(ck)
+            n += 1
+        except Exception:
+            continue
+    return n
+
+
+def save_cookies(session, cookie_dir, node_key):
+    if not cookie_dir:
+        return
+    try:
+        os.makedirs(cookie_dir, exist_ok=True)
+        p = _cookie_path(cookie_dir, node_key)
+        tmp = "%s.tmp.%d" % (p, os.getpid())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(_dump_cookies(session), f, ensure_ascii=False)
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def load_cookies(session, cookie_dir, node_key):
+    if not cookie_dir:
+        return 0
+    p = _cookie_path(cookie_dir, node_key)
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return _load_cookies(session, json.load(f))
+    except (OSError, ValueError):
+        return 0
+
+
+# ---------------- 单实例锁(防 cron/手动并发打 Google) ----------------
+class InstanceLock(object):
+    def __init__(self, lock_path):
+        self.lock_path = lock_path
+        self.fh = None
+
+    def acquire(self):
+        if not self.lock_path:
+            return True
+        try:
+            import fcntl
+            d = os.path.dirname(os.path.abspath(self.lock_path))
+            os.makedirs(d, exist_ok=True)
+            self.fh = open(self.lock_path, "w")
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except (ImportError, OSError):
+            # 无 fcntl(如 Windows)或已持有锁 → 放行/失败
+            if self.fh:
+                try:
+                    self.fh.close()
+                except OSError:
+                    pass
+                self.fh = None
+            return False
+
+    def release(self):
+        if self.fh:
+            try:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+            except (ImportError, OSError):
+                pass
+            try:
+                self.fh.close()
+            except OSError:
+                pass
+            self.fh = None
+
+
+
 def run_round(cfg, country, log_path, min_actions, max_actions,
               min_delay, max_delay, dry_run=False, timeout=20, proxy=None,
               node_key=None, rotate=False, force_ua=None, rotate_days=14,
-              fixed_ua=None):
+              fixed_ua=None, cookie_dir=None, reuse_cookies=True):
     n = random.randint(min_actions, max_actions)
     # fixed_ua 由 main 选定后传入, 保证状态文件与实际请求一致(杜绝二次选择)
     imp = fixed_ua or choose_impersonate(force=force_ua, rotate=rotate,
@@ -351,6 +498,12 @@ def run_round(cfg, country, log_path, min_actions, max_actions,
 
     _need_cffi()  # 真实请求前才要求依赖(友好报错); dry-run 无需 curl_cffi
     session = _sess(imp, proxy)
+    # 跨会话 Cookie 复用: 保持同一"设备"连续身份, 避免每次都是"全新访客"
+    n_ck = 0
+    if reuse_cookies and cookie_dir and node_key:
+        n_ck = load_cookies(session, cookie_dir, node_key)
+        if n_ck:
+            log(log_path, "cookies 载入 %d 条 (node=%s)" % (n_ck, node_key))
     # 地理一致性请求头：语言 / 时区对齐目标国家，Chromium 另补 Sec-CH-UA
     base_headers = {
         "Accept-Language": cfg["accept_language"],
@@ -420,6 +573,12 @@ def run_round(cfg, country, log_path, min_actions, max_actions,
                 time.sleep(random.randint(min_delay, max_delay))  # 人类点击间隔
     finally:
         try:
+            # 保存本次会话 cookie 供下次复用(同一设备连续性)
+            if reuse_cookies and cookie_dir and node_key:
+                save_cookies(session, cookie_dir, node_key)
+        except Exception:
+            pass
+        try:
             session.close()
         except Exception:
             pass
@@ -441,6 +600,53 @@ def check_ip(timeout=10, proxy=None):
                                info.get("city", "")))
     print("ISP    : %s" % info.get("isp", "-"))
     return 0
+
+
+def verify_effect(country, cfg, proxy=None, timeout=20, state_path=None, log_path=None):
+    """效果验证: 用第三方视角探测当前出口 IP 归属, 与目标国对比并记入状态时序。
+    返回 dict: {match, real_cc, ...}。注意: 只反映 IP 库视角, 非 Google 内部判定。"""
+    _need_cffi()
+    info = get_geo_info(proxy, timeout)
+    tgt_cc = str(cfg.get("cc", country)).upper()
+    real_cc = str(info.get("country_code", "")).upper() if info else ""
+    match = bool(real_cc and real_cc == tgt_cc)
+    res = {
+        "checked_at": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "target_cc": tgt_cc,
+        "real_cc": real_cc,
+        "real_country": info.get("country", "") if info else "",
+        "real_region": info.get("region", "") if info else "",
+        "real_city": info.get("city", "") if info else "",
+        "isp": info.get("isp", "") if info else "",
+        "ip": info.get("ip", "") if info else "",
+        "match": match,
+        "note": "第三方IP库视角, 非Google内部地区判定; 仅供趋势参考",
+    }
+    # 记入状态文件的 verify 时序(最多保留最近 200 条)
+    if state_path:
+        try:
+            d = {}
+            if os.path.exists(state_path):
+                with open(state_path, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+            hist = d.get("verify_history", [])
+            hist.append(res)
+            d["verify_history"] = hist[-200:]
+            d["verify_last"] = res
+            write_state(state_path, **d)
+        except Exception:
+            pass
+    log(log_path, "verify: target=%s real=%s match=%s ip=%s isp=%s"
+        % (tgt_cc, real_cc or "?", match, res["ip"] or "?", res["isp"] or "?"))
+    print("== 效果验证(第三方IP库视角) ==")
+    print("目标国家 : %s" % tgt_cc)
+    print("出口归属 : %s %s %s (%s)" % (res["real_country"], res["real_region"],
+                                     res["real_city"], real_cc or "?"))
+    print("出口IP   : %s" % (res["ip"] or "-"))
+    print("ISP      : %s" % (res["isp"] or "-"))
+    print("是否吻合 : %s" % ("✔ 一致" if match else "✘ 不一致"))
+    print("说明     : 仅第三方IP库视角, 非 Google 内部判定, 供趋势参考")
+    return res
 
 
 def main():
@@ -471,6 +677,14 @@ def main():
                     help="状态文件(JSON)路径，供多节点巡检/面板展示")
     ap.add_argument("--status", action="store_true", help="读取并打印状态文件后退出")
     ap.add_argument("--status-json", action="store_true", help="以 JSON 原始格式打印状态文件")
+    ap.add_argument("--verify", action="store_true",
+                    help="效果验证: 探测当前出口归属并与目标国对比, 记入状态时序后退出")
+    ap.add_argument("--cookie-dir", default=os.environ.get("COOKIE_DIR"),
+                    help="cookie 持久化目录(跨会话复用同一设备身份); 留空=不持久化")
+    ap.add_argument("--no-cookie-reuse", action="store_true",
+                    help="禁用 cookie 复用(每次全新会话)")
+    ap.add_argument("--lock-file", default=os.environ.get("LOCK_FILE"),
+                    help="单实例锁文件路径(防 cron/手动并发); 留空=不加锁")
     args = ap.parse_args()
 
     if args.status or args.status_json:
@@ -485,6 +699,10 @@ def main():
                          (args.country, "/".join(COUNTRIES)))
         return 2
     cfg = COUNTRIES[country]
+
+    if args.verify:
+        r = verify_effect(country, cfg, args.proxy, args.timeout, args.state, args.log)
+        return 0 if r.get("match") else 1
 
     if args.max_actions < args.min_actions:
         args.max_actions = args.min_actions
@@ -553,44 +771,59 @@ def main():
 
     write_state(args.state, **_base_state())  # 先写一次（运行前快照）
 
+    # 单实例锁: 防止 cron 定时与手动 once 并发同时打 Google
+    lock = None
+    if args.lock_file and not args.dry_run:
+        lock = InstanceLock(args.lock_file)
+        if not lock.acquire():
+            log(args.log, "另一实例正在运行(锁 %s), 本次跳过" % args.lock_file)
+            print("另一实例正在运行, 本次跳过")
+            return 0
+
     total = {"ok": 0, "fail": 0, "r429": 0}
-    for i in range(args.rounds):
-        log(args.log, ">>> round %d/%d" % (i + 1, args.rounds))
-        res = run_round(cfg, country, args.log, args.min_actions, args.max_actions,
-                        args.min_delay, args.max_delay, args.dry_run, args.timeout,
-                        args.proxy, node_key=node_key, rotate=args.rotate_ua,
-                        force_ua=args.ua, rotate_days=args.rotate_days,
-                        # 非 rotate: 传入 main 锁定值(确定性, 避免二次选择)
-                        # rotate: 传 None, 让每轮各自随机
-                        fixed_ua=None if args.rotate_ua else locked_imp)
-        total["ok"] += res["ok"]
-        total["fail"] += res["fail"]
-        total["r429"] += res.get("status_429", 0)
-        # 更新累计统计并落盘
-        st = _base_state()
-        # rotate 模式下每轮指纹各自随机, 顶层记录本轮实际使用值(与 last_round 一致)
-        if args.rotate_ua:
-            st["impersonate"] = res.get("impersonate", st["impersonate"])
-            st["device_family"] = res.get("device", st["device_family"])
-        st["rounds_total"] = prev.get("rounds_total", 0) + (i + 1)
-        st["ok_total"] = prev.get("ok_total", 0) + total["ok"]
-        st["fail_total"] = prev.get("fail_total", 0) + total["fail"]
-        st["rate429_total"] = prev.get("rate429_total", 0) + total["r429"]
-        st["last_round"] = {
-            "time": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-            "actions": res.get("actions"),
-            "ok": res.get("ok"),
-            "fail": res.get("fail"),
-            "status_429": res.get("status_429", 0),
-            "impersonate": res.get("impersonate"),
-            "device": res.get("device"),
-            "tz": res.get("tz"),
-        }
-        write_state(args.state, **st)
-        if i < args.rounds - 1:
-            gap = random.randint(60, 180)
-            log(args.log, "round 间休眠 %d 秒" % gap)
-            time.sleep(gap)
+    try:
+        for i in range(args.rounds):
+            log(args.log, ">>> round %d/%d" % (i + 1, args.rounds))
+            res = run_round(cfg, country, args.log, args.min_actions, args.max_actions,
+                            args.min_delay, args.max_delay, args.dry_run, args.timeout,
+                            args.proxy, node_key=node_key, rotate=args.rotate_ua,
+                            force_ua=args.ua, rotate_days=args.rotate_days,
+                            # 非 rotate: 传入 main 锁定值(确定性, 避免二次选择)
+                            # rotate: 传 None, 让每轮各自随机
+                            fixed_ua=None if args.rotate_ua else locked_imp,
+                            cookie_dir=args.cookie_dir,
+                            reuse_cookies=not args.no_cookie_reuse)
+            total["ok"] += res["ok"]
+            total["fail"] += res["fail"]
+            total["r429"] += res.get("status_429", 0)
+            # 更新累计统计并落盘
+            st = _base_state()
+            # rotate 模式下每轮指纹各自随机, 顶层记录本轮实际使用值(与 last_round 一致)
+            if args.rotate_ua:
+                st["impersonate"] = res.get("impersonate", st["impersonate"])
+                st["device_family"] = res.get("device", st["device_family"])
+            st["rounds_total"] = prev.get("rounds_total", 0) + (i + 1)
+            st["ok_total"] = prev.get("ok_total", 0) + total["ok"]
+            st["fail_total"] = prev.get("fail_total", 0) + total["fail"]
+            st["rate429_total"] = prev.get("rate429_total", 0) + total["r429"]
+            st["last_round"] = {
+                "time": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                "actions": res.get("actions"),
+                "ok": res.get("ok"),
+                "fail": res.get("fail"),
+                "status_429": res.get("status_429", 0),
+                "impersonate": res.get("impersonate"),
+                "device": res.get("device"),
+                "tz": res.get("tz"),
+            }
+            write_state(args.state, **st)
+            if i < args.rounds - 1:
+                gap = random.randint(60, 180)
+                log(args.log, "round 间休眠 %d 秒" % gap)
+                time.sleep(gap)
+    finally:
+        if lock:
+            lock.release()
 
     log(args.log, "ALL DONE ok=%d fail=%d (state=%s)" % (total["ok"], total["fail"], args.state))
     return 0

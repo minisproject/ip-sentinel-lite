@@ -1,7 +1,9 @@
 #!/bin/sh
 # ==========================================================
 # IP-Sentinel Lite 一键安装脚本
-# 用法(在解压目录内):   sh install.sh [--country SG] [--proxy socks5h://..] [--interval 20] [--no-service]
+# 用法(在解压目录内):
+#   sh install.sh [--country SG] [--proxy socks5h://..] [--interval 20]
+#                 [--pip-index URL] [--no-service]
 # 逻辑: 装依赖 -> 建venv -> 装curl_cffi -> 部署文件 -> 装配置 -> 注册服务/定时
 # 支持 Debian/Ubuntu/RHEL/CentOS/Alpine/Arch
 # ==========================================================
@@ -54,13 +56,19 @@ ok "包管理器: ${PKG:-未知(将跳过系统依赖安装)}"
 
 pkg_install() {
     case "$PKG" in
-        apt) apt-get update -y >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" >/dev/null 2>&1 ;;
+        apt) apt-get update -y >/dev/null 2>&1 || true; DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" >/dev/null 2>&1 ;;
         dnf) dnf install -y "$@" >/dev/null 2>&1 ;;
         yum) yum install -y "$@" >/dev/null 2>&1 ;;
         apk) apk add --no-cache "$@" >/dev/null 2>&1 ;;
         pacman) pacman -Sy --noconfirm "$@" >/dev/null 2>&1 ;;
         *) return 1 ;;
     esac
+}
+# 失败可见版: 失败时打印提示而非静默
+pkg_install_or_warn() {
+    if ! pkg_install "$@"; then
+        c_ylw "  软件包安装可能失败: $* (继续尝试, 若后续步骤报错请手动安装)"
+    fi
 }
 
 # ---------- 2. 确保 python3 ----------
@@ -151,14 +159,21 @@ else
     cp "$SRC_DIR/conf/ipa.conf" "$CONF"
     ok "已生成默认配置"
 fi
+chmod 600 "$CONF"  # 配置可能含代理凭据, 仅 root 可读
 # 用命令行参数覆盖配置
+# 说明: KEY=VALUE 均为单行 KEY=VALUE 格式; VALUE 不含换行。
+#       用 awk 重写避免 sed 对 &/\ 等特殊字符的展开破坏。
 set_conf() {  # $1=key $2=value
+    [ -z "$1" ] && return 0
     [ -z "$2" ] && return 0
-    if grep -q "^$1=" "$CONF"; then
-        sed -i "s|^$1=.*|$1=$2|" "$CONF"
-    else
-        echo "$1=$2" >> "$CONF"
-    fi
+    TMPF="$CONF.tmp.$$"
+    awk -v k="$1" -v v="$2" '
+        BEGIN { done=0 }
+        $0 ~ "^" k "=" { print k "=" v; done=1; next }
+        { print }
+        END { if (!done) print k "=" v }
+    ' "$CONF" > "$TMPF" && mv "$TMPF" "$CONF"
+    chmod 600 "$CONF" 2>/dev/null || true
 }
 [ -n "$COUNTRY" ] && set_conf COUNTRY "$(echo "$COUNTRY" | tr 'a-z' 'A-Z')"
 [ -n "$PROXY_OVERRIDE" ] && set_conf PROXY "$PROXY_OVERRIDE"
@@ -180,11 +195,17 @@ else
         systemctl is-active --quiet ipa && ok "systemd 服务已启动: ipa" || c_ylw "服务状态异常, 请 systemctl status ipa 查看"
     else
         say "无 systemd, 使用 cron 兜底 (每 ${INTERVAL} 分钟) ..."
-        CRON_LINE="*/${INTERVAL} * * * * $APP_HOME/bin/ipa-run.sh once >/dev/null 2>&1"
+        # INTERVAL 校验: 1-59
+        case "$INTERVAL" in
+            ''|*[!0-9]*) INTERVAL=20 ;;
+            *) [ "$INTERVAL" -lt 1 ] && INTERVAL=1; [ "$INTERVAL" -gt 59 ] && INTERVAL=59 ;;
+        esac
+        # 随机偏移防惊群: cron 精确到分钟, 这里用 sleep 0-119s 打散
+        CRON_LINE="*/${INTERVAL} * * * * sleep \$((RANDOM \\% 120)); $APP_HOME/bin/ipa-run.sh once >/dev/null 2>&1"
         ( crontab -l 2>/dev/null | grep -v 'ipa-run.sh once'; echo "$CRON_LINE" ) | crontab -
         # 立即跑一次
         $APP_HOME/bin/ipa-run.sh once >/dev/null 2>&1 || true
-        ok "cron 已注册"
+        ok "cron 已注册 (*/$INTERVAL + 随机偏移)"
     fi
 fi
 

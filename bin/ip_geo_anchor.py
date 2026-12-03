@@ -95,9 +95,12 @@ COUNTRIES = {
                        "https://www.commbank.com.au/", "https://www.amazon.com.au/"]),
 }
 
-# curl_cffi 浏览器指纹池：桌面 + 移动端，覆盖不同内核/版本
-# 注意：UA 与 TLS 由 curl_cffi 依据 impersonate 目标自动保持一致，
-#       切勿手动改 User-Agent，否则 UA↔TLS 不匹配反而是破绽。
+# 已在 v1.0.3 移除手动 Sec-CH-UA 生成。
+# 原因: 桌面 chrome/edge/safari 目标的真实 UA 平台(Mac/Win)与手工推导的
+# sec-ch-ua-platform 不一致; 版本号 fallback 也可能与 curl_cffi 实际 UA 不符。
+# curl_cffi 自身会在支持的 impersonate 目标上发出正确匹配的 CH 头,
+# 手工补头反而造成 UA↔CH 不一致的穿帮。真实浏览器不做多余的事, 我们也不做。
+# 已删除死代码 get_egress_ip(被 get_geo_info 取代)。
 IMPERSONATE_POOL = [
     # 桌面 Chrome
     "chrome", "chrome124", "chrome131", "chrome136", "chrome152",
@@ -166,33 +169,6 @@ def write_state(state_path, **kw):
         sys.stderr.write("写状态文件失败 %s: %s\n" % (state_path, e))
 
 
-def get_egress_ip(proxy=None, timeout=10):
-    """尽力探测当前出口公网 IP（用于锁定稳定指纹）；失败返回 None"""
-    if cffi is None:
-        return None
-    try:
-        s = _sess("chrome", proxy)
-        for url in ("https://api.ip.sb/geoip", "https://ifconfig.me/ip",
-                    "https://ipinfo.io/ip"):
-            try:
-                r = s.get(url, timeout=timeout)
-                t = r.text.strip()
-                if t.startswith("{"):
-                    import json as _j
-                    ip = _j.loads(t).get("ip", "")
-                else:
-                    ip = t.splitlines()[0].strip()
-                if ip and ":" not in ip[:4] and len(ip) <= 15:
-                    s.close()
-                    return ip
-            except Exception:
-                continue
-        s.close()
-    except Exception:
-        pass
-    return None
-
-
 def device_family(imp):
     """根据 impersonate 目标判断设备族：mobile / desktop"""
     i = (imp or "").lower()
@@ -215,20 +191,10 @@ def tz_offset(tz):
 
 
 def sec_ch_ua(imp):
-    """根据 Chrome 版本给出配套的 Sec-CH-UA 头；非 Chromium 返回 None"""
-    i = (imp or "").lower()
-    if not (i.startswith("chrome") or i.startswith("edge")):
-        return None
-    import re
-    m = re.search(r"(\d{2,3})", i)
-    major = m.group(1) if m else "131"
-    brand = "Microsoft Edge" if i.startswith("edge") else "Google Chrome"
-    plat = '"Android"' if "android" in i else ('"macOS"' if "macos" in i else '"Windows"')
-    return {
-        "sec-ch-ua": '"%s";v="%s", "Chromium";v="%s", "Not.A/Brand";v="24"' % (brand, major, major),
-        "sec-ch-ua-mobile": "?1" if "android" in i else "?0",
-        "sec-ch-ua-platform": plat,
-    }
+    """已废弃: 不再手工生成 Sec-CH-UA 头。
+    curl_cffi 会在支持的目标上自动发送与 UA 一致的 CH 头;
+    手工推导的 platform/version 与真实 UA 不符时反而穿帮(见 v1.0.3 review)。"""
+    return None
 
 
 def choose_impersonate(force=None, rotate=False, node_key=None, rotate_days=14):
@@ -291,8 +257,9 @@ def print_status(state_path, as_json=False):
     print("指纹(UA)    : %s  [%s]" % (d.get("impersonate", "-"), d.get("device_family", "-")))
     print("指纹轮换    : 每 %s 天" % d.get("rotate_days", "-"))
     print("时区对齐    : %s (%s)" % (d.get("tz", "-"), d.get("tz_offset", "-")))
-    print("累计执行    : %s 轮, 成功 %s / 失败 %s" % (
-        d.get("rounds_total", 0), d.get("ok_total", 0), d.get("fail_total", 0)))
+    print("累计执行    : %s 轮, 成功 %s / 失败 %s / 限流429 %s" % (
+        d.get("rounds_total", 0), d.get("ok_total", 0), d.get("fail_total", 0),
+        d.get("rate429_total", 0)))
     last = d.get("last_round") or {}
     if last:
         print("上一轮      : %s  动作 %s, ok=%s fail=%s status429=%s" % (
@@ -310,11 +277,10 @@ def jitter(base, span):
 
 def build_plan(cfg, n_actions, family="desktop"):
     """生成一轮动作 URL 列表：[{kind,url}, ...]
-    设备族联动：手机更偏本地站/新闻/地图，桌面更偏搜索/新闻。"""
+    设备族联动：手机更偏本地站/新闻/地图，桌面更偏搜索/新闻。
+    每个动作独立选词(真人每动作换词, 同轮同词是机器特征)。"""
     lat = jitter(cfg["lat"], 270)
     lon = jitter(cfg["lon"], 270)
-    kw = random.choice(cfg["keywords"])
-    ekw = quote(kw)
     # 动作概率分布（search, news, maps, local）
     if family == "mobile":
         weights = [(30, "search"), (60, "news"), (88, "maps"), (100, "local")]
@@ -324,6 +290,8 @@ def build_plan(cfg, n_actions, family="desktop"):
     for _ in range(n_actions):
         dice = random.randint(1, 100)
         kind = next(k for bound, k in weights if dice <= bound)
+        kw = random.choice(cfg["keywords"])  # 动作级选词
+        ekw = quote(kw)
         if kind == "search":
             url = "https://www.google.com/search?q=%s&%s" % (ekw, cfg["lang"])
         elif kind == "news":
@@ -335,8 +303,8 @@ def build_plan(cfg, n_actions, family="desktop"):
                    % (ekw, a_lat, a_lon, cfg["lang"]))
         else:
             url = random.choice(cfg["locals"])
-        plan.append({"kind": kind, "url": url})
-    return plan, kw, (lat, lon)
+        plan.append({"kind": kind, "url": url, "kw": kw})
+    return plan, random.choice(cfg["keywords"]), (lat, lon)  # 首个词仅用于日志
 
 
 def _sess(imp, proxy=None):
@@ -348,10 +316,12 @@ def _sess(imp, proxy=None):
 
 def run_round(cfg, country, log_path, min_actions, max_actions,
               min_delay, max_delay, dry_run=False, timeout=20, proxy=None,
-              node_key=None, rotate=False, force_ua=None, rotate_days=14):
+              node_key=None, rotate=False, force_ua=None, rotate_days=14,
+              fixed_ua=None):
     n = random.randint(min_actions, max_actions)
-    imp = choose_impersonate(force=force_ua, rotate=rotate, node_key=node_key,
-                             rotate_days=rotate_days)
+    # fixed_ua 由 main 选定后传入, 保证状态文件与实际请求一致(杜绝二次选择)
+    imp = fixed_ua or choose_impersonate(force=force_ua, rotate=rotate,
+                                         node_key=node_key, rotate_days=rotate_days)
     family = device_family(imp)
     plan, kw, (lat, lon) = build_plan(cfg, n, family)
     tzoff = tz_offset(cfg.get("tz", "UTC"))
@@ -367,6 +337,7 @@ def run_round(cfg, country, log_path, min_actions, max_actions,
                 "status_429": 0, "impersonate": imp, "device": family,
                 "tz": cfg.get("tz", "UTC"), "tz_offset": tzoff}
 
+    _need_cffi()  # 真实请求前才要求依赖(友好报错); dry-run 无需 curl_cffi
     session = _sess(imp, proxy)
     # 地理一致性请求头：语言 / 时区对齐目标国家，Chromium 另补 Sec-CH-UA
     base_headers = {
@@ -375,11 +346,24 @@ def run_round(cfg, country, log_path, min_actions, max_actions,
                   "image/webp,*/*;q=0.8",
         "Upgrade-Insecure-Requests": "1",
     }
-    ch = sec_ch_ua(imp)
+    ch = sec_ch_ua(imp)  # 现恒为 None, 保留调用点以便将来有可靠的 CH 生成策略
     if ch:
         base_headers.update(ch)
     ok = fail = status429 = 0
     last_url = None
+
+    def _referer(prev, cur):
+        """跨站只发 origin(strict-origin-when-cross-origin 默认行为), 同站发全 URL"""
+        if not prev:
+            return None
+        try:
+            from urllib.parse import urlparse
+            if urlparse(prev).netloc == urlparse(cur).netloc:
+                return prev
+            return "%s://%s/" % (urlparse(prev).scheme, urlparse(prev).netloc)
+        except Exception:
+            return None
+
     try:
         # 会话预热：先访问 Google 首页种下 cookie（consent/NID 等），
         # 让后续搜索/新闻更接近真实会话；失败不影响主流程
@@ -393,8 +377,9 @@ def run_round(cfg, country, log_path, min_actions, max_actions,
                 log(log_path, "warmup skipped: %s" % str(e)[:80])
         for a in plan:
             headers = dict(base_headers)
-            if last_url:
-                headers["Referer"] = last_url
+            ref = _referer(last_url, a["url"])
+            if ref:
+                headers["Referer"] = ref
             done = False
             for attempt in range(1, 3):  # 最多2次(1次重试)，应对代理瞬时抖动
                 try:
@@ -405,10 +390,11 @@ def run_round(cfg, country, log_path, min_actions, max_actions,
                         note = " [retry]"
                     if r.status_code == 429:
                         status429 += 1
-                        note += " [429被限流-该出口IP搜索被节流,非脚本错误]"
+                        note += " [429限流,不计有效信号]"
+                    else:
+                        ok += 1  # 429 是节流响应, 不计入有效命中
                     log(log_path, "hit %-6s %s -> HTTP %s (%s B)%s" %
                         (a["kind"], a["url"], r.status_code, len(r.content), note))
-                    ok += 1
                     last_url = a["url"]
                     done = True
                     break
@@ -432,31 +418,17 @@ def run_round(cfg, country, log_path, min_actions, max_actions,
 
 
 def check_ip(timeout=10, proxy=None):
-    """打印当前出口 IP 及归属（多接口 best-effort，按顺序取第一个成功的）"""
+    """打印当前出口 IP 及归属（多接口 best-effort，成功即停）"""
     _need_cffi()
-    session = _sess("chrome", proxy)
-    eps = [
-        ("ip-api", "http://ip-api.com/json/?fields=status,country,regionName,city,isp,query"),
-        ("ip.sb", "https://api.ip.sb/geoip"),
-        ("cf-trace", "https://www.cloudflare.com/cdn-cgi/trace"),
-        ("ipinfo", "https://ipinfo.io/json"),
-        ("ipify", "https://api.ipify.org?format=json"),
-    ]
-    got = False
-    try:
-        for name, url in eps:
-            if got and name == "ipify":
-                continue
-            try:
-                r = session.get(url, timeout=timeout)
-                txt = r.text.strip()
-                print("[%-9s] %s" % (name, txt[:300]))
-                if r.status_code == 200 and '"status":"fail"' not in txt and '"status": "fail"' not in txt:
-                    got = True
-            except Exception as e:  # noqa
-                print("[%-9s] ERR %s" % (name, e))
-    finally:
-        session.close()
+    info = get_geo_info(proxy, timeout)
+    if not info:
+        print("所有 IP 归属接口均失败(网络不通或被墙)")
+        return 1
+    print("出口IP : %s" % info.get("ip", "-"))
+    print("归属   : %s %s %s" % (info.get("country", ""), info.get("region", ""),
+                               info.get("city", "")))
+    print("ISP    : %s" % info.get("isp", "-"))
+    return 0
 
 
 def main():
@@ -493,8 +465,7 @@ def main():
         return print_status(args.state, as_json=args.status_json)
 
     if args.check_ip:
-        check_ip(args.timeout, args.proxy)
-        return 0
+        return check_ip(args.timeout, args.proxy)
 
     country = args.country.upper()
     if country not in COUNTRIES:
@@ -564,20 +535,23 @@ def main():
 
     write_state(args.state, **_base_state())  # 先写一次（运行前快照）
 
-    total = {"ok": 0, "fail": 0}
+    total = {"ok": 0, "fail": 0, "r429": 0}
     for i in range(args.rounds):
         log(args.log, ">>> round %d/%d" % (i + 1, args.rounds))
         res = run_round(cfg, country, args.log, args.min_actions, args.max_actions,
                         args.min_delay, args.max_delay, args.dry_run, args.timeout,
                         args.proxy, node_key=node_key, rotate=args.rotate_ua,
-                        force_ua=args.ua, rotate_days=args.rotate_days)
+                        force_ua=args.ua, rotate_days=args.rotate_days,
+                        fixed_ua=locked_imp if not args.rotate_ua and not args.ua else None)
         total["ok"] += res["ok"]
         total["fail"] += res["fail"]
+        total["r429"] += res.get("status_429", 0)
         # 更新累计统计并落盘
         st = _base_state()
         st["rounds_total"] = prev.get("rounds_total", 0) + (i + 1)
         st["ok_total"] = prev.get("ok_total", 0) + total["ok"]
         st["fail_total"] = prev.get("fail_total", 0) + total["fail"]
+        st["rate429_total"] = prev.get("rate429_total", 0) + total["r429"]
         st["last_round"] = {
             "time": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
             "actions": res.get("actions"),

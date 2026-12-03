@@ -26,10 +26,18 @@ jobs:
       - name: 打包部署包
         run: |
           rm -rf bin/__pycache__ dist
-          mkdir -p dist
-          tar czf dist/ip-sentinel-lite.tar.gz --exclude='__pycache__' ip-sentinel-lite 2>/dev/null || \
-          tar czf dist/ip-sentinel-lite.tar.gz --exclude='__pycache__' \
-            --transform 's,^\.,ip-sentinel-lite,' .
+          mkdir -p dist /tmp/pkg/ip-sentinel-lite
+          # 干净打包：排除 .git / dist / 缓存，并统一到 ip-sentinel-lite/ 顶层目录
+          if command -v rsync >/dev/null 2>&1; then
+            rsync -a --exclude='.git' --exclude='dist' --exclude='__pycache__' \
+                  --exclude='*.pyc' --exclude='*.log' ./ /tmp/pkg/ip-sentinel-lite/
+          else
+            tar cf - --exclude='.git' --exclude='dist' --exclude='__pycache__' \
+                --exclude='*.pyc' --exclude='*.log' . | tar xf - -C /tmp/pkg/ip-sentinel-lite
+          fi
+          tar czf dist/ip-sentinel-lite.tar.gz -C /tmp/pkg ip-sentinel-lite
+          echo '--- 产物内容 ---'
+          tar tzf dist/ip-sentinel-lite.tar.gz
           ls -lh dist/
 
       - name: 上传为 Actions 产物

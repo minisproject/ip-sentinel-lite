@@ -17,6 +17,7 @@ SRC_DIR=$(cd "$(dirname "$0")" && pwd)
 COUNTRY=""
 PROXY_OVERRIDE=""
 INTERVAL=""
+PIP_INDEX_ARG=""
 NO_SERVICE=0
 
 while [ $# -gt 0 ]; do
@@ -24,8 +25,9 @@ while [ $# -gt 0 ]; do
         --country) COUNTRY="$2"; shift 2 ;;
         --proxy) PROXY_OVERRIDE="$2"; shift 2 ;;
         --interval) INTERVAL="$2"; shift 2 ;;
+        --pip-index) PIP_INDEX_ARG="$2"; shift 2 ;;
         --no-service) NO_SERVICE=1; shift ;;
-        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
         *) echo "未知参数: $1"; exit 1 ;;
     esac
 done
@@ -100,20 +102,24 @@ ok "venv 就绪"
 # ---------- 5. 安装 curl_cffi ----------
 say "安装 curl_cffi ..."
 PIP="$APP_HOME/venv/bin/pip"
-# 读取配置里的镜像（若已存在旧配置）
+# 镜像优先级: 命令行 --pip-index > 配置 PIP_INDEX_URL > 空(官方)
 [ -f "$CONF" ] && . "$CONF" 2>/dev/null || true
-MIRROR="${PIP_INDEX_URL:-}"
+MIRROR="${PIP_INDEX_ARG:-${PIP_INDEX_URL:-}}"
 PIPMIRROR=""
-[ -n "$MIRROR" ] && PIPMIRROR="--index-url $MIRROR --trusted-host $(echo "$MIRROR" | awk -F/ '{print $3}')"
+if [ -n "$MIRROR" ]; then
+    HOST=$(echo "$MIRROR" | awk -F/ '{print $3}')
+    PIPMIRROR="--index-url $MIRROR --trusted-host $HOST"
+fi
 
 install_curl_cffi() {
-    # 优先: 本地 wheels 目录里匹配当前平台的 wheel
-    PYV=$(python3 -c 'import sys;print("%d.%d"%sys.version_info[:2])')
-    WHEEL=$(ls "$SRC_DIR"/wheels/curl_cffi-*.whl 2>/dev/null | grep -Ei "cp3[0-9]+|abi3" | head -n1)
-    # 先升级基础工具
+    # 优先: 本地 wheels 目录里匹配当前平台的 wheel（纯离线可用）
+    WHEEL=$(ls "$SRC_DIR"/wheels/curl_cffi-*.whl 2>/dev/null | grep -Ei "abi3|cp3" | head -n1)
     $PIP install -q $PIPMIRROR --upgrade pip >/dev/null 2>&1 || true
     if [ -n "$WHEEL" ]; then
-        say "  发现本地 wheel: $(basename "$WHEEL")"
+        say "  发现本地 wheel: $(basename "$WHEEL") (离线安装)"
+        # 离线: 仅从 wheel 目录取依赖，若缺依赖则回退镜像
+        $PIP install -q --no-index --find-links "$SRC_DIR/wheels" "$WHEEL" 2>/dev/null && return 0
+        say "  离线依赖不全, 改用镜像补装..."
         $PIP install -q $PIPMIRROR "$WHEEL" && return 0
         say "  wheel 安装失败, 回退在线安装..."
     fi
@@ -157,6 +163,7 @@ set_conf() {  # $1=key $2=value
 [ -n "$COUNTRY" ] && set_conf COUNTRY "$(echo "$COUNTRY" | tr 'a-z' 'A-Z')"
 [ -n "$PROXY_OVERRIDE" ] && set_conf PROXY "$PROXY_OVERRIDE"
 [ -n "$INTERVAL" ] && set_conf INTERVAL "$INTERVAL"
+[ -n "$PIP_INDEX_ARG" ] && set_conf PIP_INDEX_URL "$PIP_INDEX_ARG"
 ok "配置: 国家=$(grep '^COUNTRY=' "$CONF" | cut -d= -f2) 间隔=$(grep '^INTERVAL=' "$CONF" | cut -d= -f2)min"
 
 # ---------- 8. 注册服务 ----------

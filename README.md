@@ -15,7 +15,12 @@ cd ip-sentinel-lite
 sudo sh install.sh --country SG
 # 若需代理出口:
 sudo sh install.sh --country SG --proxy socks5h://1.2.3.4:10805
+# 网络受限时用国内 pip 镜像:
+sudo sh install.sh --country SG --pip-index https://mirrors.aliyun.com/pypi/simple/
 ```
+
+参数：`--country` 目标国 / `--proxy` 出口代理 / `--interval` 分钟 / `--pip-index` pip镜像 /
+`--no-service` 只装不注册服务。
 
 安装完成即自动常驻（systemd 或 cron）。改配置后重启：`systemctl restart ipa`。
 

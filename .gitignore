@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# 运行产物
+*.log
+state.json
+*.state.json
+
+# 本地 wheel（按需放入，不提交二进制）
+wheels/*.whl
+!wheels/.gitkeep
+
+# 系统
+.DS_Store

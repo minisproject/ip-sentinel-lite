@@ -1,0 +1,17 @@
+[Unit]
+Description=IP-Sentinel Lite (区域信号锚定 / IP 归属养护)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/ip-sentinel-lite/ipa.conf
+ExecStart=/opt/ip-sentinel-lite/bin/ipa-daemon.sh
+Restart=always
+RestartSec=30
+# 轻度资源限制，避免长期挂机占用
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

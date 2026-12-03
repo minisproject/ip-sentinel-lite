@@ -5,7 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/ip-sentinel-lite/ipa.conf
+# 不加载 EnvironmentFile: 配置由 ipa-daemon.sh 自行安全解析(KEY=VALUE 含空格时
+# systemd 的 EnvironmentFile 规则与 shell 不同, 双重解析易冲突)
 ExecStart=/opt/ip-sentinel-lite/bin/ipa-daemon.sh
 Restart=always
 RestartSec=30

@@ -156,15 +156,25 @@ def write_state(state_path, **kw):
     try:
         d = os.path.dirname(os.path.abspath(state_path))
         os.makedirs(d, exist_ok=True)
-        tmp = state_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(kw, f, ensure_ascii=False, indent=2)
-            f.flush()
+        # tmp 用 pid+随机后缀, 避免 cron 与手动并发时同名互踩
+        tmp = "%s.tmp.%d.%d" % (state_path, os.getpid(), random.randint(0, 1 << 30))
+        # 文件可能含代理凭据, 强制 600(仅属主可读)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(kw, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, state_path)
+        except Exception:
             try:
-                os.fsync(f.fileno())
+                os.unlink(tmp)
             except OSError:
                 pass
-        os.replace(tmp, state_path)
+            raise
     except OSError as e:
         sys.stderr.write("写状态文件失败 %s: %s\n" % (state_path, e))
 
@@ -304,7 +314,9 @@ def build_plan(cfg, n_actions, family="desktop"):
         else:
             url = random.choice(cfg["locals"])
         plan.append({"kind": kind, "url": url, "kw": kw})
-    return plan, random.choice(cfg["keywords"]), (lat, lon)  # 首个词仅用于日志
+    # 返回首个动作实际用的词作为日志展示(不代表整轮唯一样本, 日志标记 first)
+    first_kw = plan[0]["kw"] if plan else ""
+    return plan, first_kw, (lat, lon)
 
 
 def _sess(imp, proxy=None):
@@ -326,7 +338,7 @@ def run_round(cfg, country, log_path, min_actions, max_actions,
     plan, kw, (lat, lon) = build_plan(cfg, n, family)
     tzoff = tz_offset(cfg.get("tz", "UTC"))
     log(log_path, "===== round start country=%s impersonate=%s device=%s tz=%s node=%s "
-        "kw=%s coord=%s,%s actions=%d ====="
+        "kw(first)=%s coord=%s,%s actions=%d ====="
         % (country, imp, family, cfg.get("tz", "UTC"), node_key or "-", kw, lat, lon, n))
 
     if dry_run:
@@ -478,9 +490,14 @@ def main():
         args.max_actions = args.min_actions
 
     # 计算稳定节点键：优先 --node-key > 出口IP > 主机名
+    # dry-run 只打印计划, 不做任何网络探测(用主机名兜底即可)
     node_key = args.node_key
     geo = {}
-    if not node_key:
+    if args.dry_run:
+        if not node_key:
+            import socket
+            node_key = socket.gethostname()
+    elif not node_key:
         geo = get_geo_info(args.proxy, timeout=min(args.timeout, 10))
         node_key = geo.get("ip")
     else:
@@ -503,7 +520,7 @@ def main():
     except Exception:
         prev = {}
 
-    def _base_state(res=None, done=False):
+    def _base_state():
         st = {
             "updated_at": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
             "country": country,
@@ -524,6 +541,7 @@ def main():
             "rounds_total": prev.get("rounds_total", 0),
             "ok_total": prev.get("ok_total", 0),
             "fail_total": prev.get("fail_total", 0),
+            "rate429_total": prev.get("rate429_total", 0),
             "last_round": prev.get("last_round", {}),
             "last_error": prev.get("last_error", ""),
         }
@@ -542,12 +560,18 @@ def main():
                         args.min_delay, args.max_delay, args.dry_run, args.timeout,
                         args.proxy, node_key=node_key, rotate=args.rotate_ua,
                         force_ua=args.ua, rotate_days=args.rotate_days,
-                        fixed_ua=locked_imp if not args.rotate_ua and not args.ua else None)
+                        # 非 rotate: 传入 main 锁定值(确定性, 避免二次选择)
+                        # rotate: 传 None, 让每轮各自随机
+                        fixed_ua=None if args.rotate_ua else locked_imp)
         total["ok"] += res["ok"]
         total["fail"] += res["fail"]
         total["r429"] += res.get("status_429", 0)
         # 更新累计统计并落盘
         st = _base_state()
+        # rotate 模式下每轮指纹各自随机, 顶层记录本轮实际使用值(与 last_round 一致)
+        if args.rotate_ua:
+            st["impersonate"] = res.get("impersonate", st["impersonate"])
+            st["device_family"] = res.get("device", st["device_family"])
         st["rounds_total"] = prev.get("rounds_total", 0) + (i + 1)
         st["ok_total"] = prev.get("ok_total", 0) + total["ok"]
         st["fail_total"] = prev.get("fail_total", 0) + total["fail"]

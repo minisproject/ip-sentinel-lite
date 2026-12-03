@@ -48,5 +48,7 @@ while true; do
     [ -n "$PROXY" ] && set -- "$@" --proxy "$PROXY"
     [ -n "$NODE_KEY" ] && set -- "$@" --node-key "$NODE_KEY"
     "$VENV/bin/python" "$APP" "$@"
-    sleep $((INTERVAL * 60))
+    # 防惊群: 基础间隔 + 0-120s 随机抖动(用 awk 取随机, 兼容 dash/busybox 无 $RANDOM)
+    JIT=$(awk 'BEGIN{srand();print int(rand()*120)}')
+    sleep $((INTERVAL * 60 + JIT))
 done

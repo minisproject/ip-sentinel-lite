@@ -64,21 +64,23 @@ pkg_install() {
         *) return 1 ;;
     esac
 }
-# 失败可见版: 失败时打印提示而非静默
+# 失败可见版: 失败时打印提示而非静默(所有调用点都走这个)
 pkg_install_or_warn() {
     if ! pkg_install "$@"; then
         c_ylw "  软件包安装可能失败: $* (继续尝试, 若后续步骤报错请手动安装)"
+        return 1
     fi
+    return 0
 }
 
 # ---------- 2. 确保 python3 ----------
 if ! command -v python3 >/dev/null 2>&1; then
     say "安装 python3..."
     case "$PKG" in
-        apt) pkg_install python3 ;;
-        dnf|yum) pkg_install python3 ;;
-        apk) pkg_install python3 ;;
-        pacman) pkg_install python ;;
+        apt) pkg_install_or_warn python3 ;;
+        dnf|yum) pkg_install_or_warn python3 ;;
+        apk) pkg_install_or_warn python3 ;;
+        pacman) pkg_install_or_warn python ;;
         *) die "未找到 python3，请先安装 Python3.8+" ;;
     esac
 fi
@@ -90,10 +92,10 @@ say "检查 venv 支持..."
 if ! python3 -m venv --help >/dev/null 2>&1; then
     say "安装 python3-venv..."
     case "$PKG" in
-        apt) pkg_install python3-venv python3-pip ;;
-        dnf|yum) pkg_install python3-pip ;;
-        apk) pkg_install python3 py3-pip ;;
-        pacman) pkg_install python-pip ;;
+        apt) pkg_install_or_warn python3-venv python3-pip ;;
+        dnf|yum) pkg_install_or_warn python3-pip ;;
+        apk) pkg_install_or_warn python3 py3-pip ;;
+        pacman) pkg_install_or_warn python-pip ;;
     esac
 fi
 if ! python3 -m venv --help >/dev/null 2>&1; then
@@ -111,7 +113,12 @@ ok "venv 就绪"
 say "安装 curl_cffi ..."
 PIP="$APP_HOME/venv/bin/pip"
 # 镜像优先级: 命令行 --pip-index > 配置 PIP_INDEX_URL > 空(官方)
-[ -f "$CONF" ] && . "$CONF" 2>/dev/null || true
+# 注意: 不直接 source 配置(值含空格会中断解析并吞掉后续键), 仅安全提取单键
+get_conf_val() {  # $1=key
+    [ -f "$CONF" ] || return 0
+    awk -F= -v k="$1" '$1==k {sub(/^[^=]*=/,""); print; exit}' "$CONF"
+}
+PIP_INDEX_URL=$(get_conf_val PIP_INDEX_URL)
 MIRROR="${PIP_INDEX_ARG:-${PIP_INDEX_URL:-}}"
 PIPMIRROR=""
 if [ -n "$MIRROR" ]; then
@@ -200,8 +207,10 @@ else
             ''|*[!0-9]*) INTERVAL=20 ;;
             *) [ "$INTERVAL" -lt 1 ] && INTERVAL=1; [ "$INTERVAL" -gt 59 ] && INTERVAL=59 ;;
         esac
-        # 随机偏移防惊群: cron 精确到分钟, 这里用 sleep 0-119s 打散
-        CRON_LINE="*/${INTERVAL} * * * * sleep \$((RANDOM \\% 120)); $APP_HOME/bin/ipa-run.sh once >/dev/null 2>&1"
+        # 随机偏移防惊群: cron 由 /bin/sh(dash/busybox) 执行, 无 $RANDOM;
+        # 且 crontab 中 % 需转义。改用 awk 取随机数(无 RANDOM、无 %)。
+        JITTER='sleep $(awk '"'"'BEGIN{srand();print int(rand()*120)}'"'"')'
+        CRON_LINE="*/${INTERVAL} * * * * ${JITTER}; $APP_HOME/bin/ipa-run.sh once >/dev/null 2>&1"
         ( crontab -l 2>/dev/null | grep -v 'ipa-run.sh once'; echo "$CRON_LINE" ) | crontab -
         # 立即跑一次
         $APP_HOME/bin/ipa-run.sh once >/dev/null 2>&1 || true
